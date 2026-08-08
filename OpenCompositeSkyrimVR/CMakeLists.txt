@@ -1065,8 +1065,9 @@ target_compile_definitions(OCUDapaCharacterMotionTest PRIVATE NOMINMAX WIN32_LEA
 target_link_libraries(OCUDapaCharacterMotionTest PRIVATE d3d11 d3dcompiler)
 
 # Runs tests/xrlayers-fixtures/ through the same jsoncpp and the same validation predicates as
-# DrvOpenXR::ReadApiLayerManifest, plus the game-folder containment cases. Excluded from normal
-# builds; see docs/API-LAYERS-TESTING.md.
+# DrvOpenXR::ReadApiLayerManifest, plus the game-folder containment and duplicate-name cases.
+# Excluded from normal builds, as OCURuntimeSemanticsSelfTest above is; the test's own header
+# comment has the build and run lines.
 if (WIN32)
 	add_executable(OCUApiLayerManifestSelfTest EXCLUDE_FROM_ALL
 		tests/ApiLayerManifestSelfTest.cpp
