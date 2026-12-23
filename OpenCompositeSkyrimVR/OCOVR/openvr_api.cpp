@@ -558,7 +558,7 @@ extern "C" __declspec(dllexport) void OCU_CombatHaptic(int hand, int kind, unsig
 // except by making OCU ask again. OCU already rebuilds on its own initiative when the game changes
 // render target size; this is the same path.
 //
-// See docs/API-LAYERS.md for which swapchains this reaches - it is not all of them.
+// Compositor::InvalidateSwapchains lists which swapchains this reaches - it is not all of them.
 extern "C" __declspec(dllexport) void OCU_InvalidateSwapchains()
 {
 	Compositor::InvalidateSwapchains();

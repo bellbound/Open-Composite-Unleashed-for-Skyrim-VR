@@ -54,21 +54,17 @@ public:
 	 * Throw away the swapchains of every participating owner and build fresh ones on the next
 	 * submitted frame. The same thing we do on our own initiative when the game's submitted
 	 * texture changes size or format, asked for from outside. Reached from a mod through the
-	 * OCU_InvalidateSwapchains export; see docs/API-LAYERS.md.
+	 * OCU_InvalidateSwapchains export.
 	 *
 	 * A counter rather than a flag, because the owners are independent and a consumed-once flag
 	 * would be cleared by whichever submitted first, leaving the rest never rebuilding. Each
 	 * compares against its own stored copy, so they need no coordination.
 	 *
-	 * Participating owners, exhaustively: DX11Compositor — which is both the game's eye textures
-	 * and, through BaseOverlay, every overlay — plus ASWProvider and SpaceWarpProvider.
-	 *
-	 * Everything else that owns an XrSwapchain does NOT rebuild, so a caller must not hand those
-	 * chains images it will later need back; asking will not get them back. That is VRKeyboard,
-	 * VRMenuLaser and BaseOverlay's trail chain, which all call xrCreateSwapchain themselves, and
-	 * also the DX12, OpenGL and Vulkan compositors. Those three are unreachable in Skyrim VR (a
-	 * D3D11 game, and BaseCompositor picks the subclass from the texture type the game submits)
-	 * but they are compiled, so they are listed here rather than left implied.
+	 * Participating owners: DX11Compositor (the game's eye textures and every overlay) and
+	 * ASWProvider. Every other XrSwapchain does NOT rebuild, so a caller must not hand those images
+	 * it will later need back: the keyboard, the menu laser and its texture atlas, the overlay trail,
+	 * the cable and foveation debug overlays, and the DX12, OpenGL and Vulkan compositors, which
+	 * Skyrim VR never uses.
 	 *
 	 * Takes effect on the next frame. Safe from any thread.
 	 */
