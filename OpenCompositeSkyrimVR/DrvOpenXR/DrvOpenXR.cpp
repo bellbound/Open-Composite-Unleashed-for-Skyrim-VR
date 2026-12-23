@@ -8,15 +8,13 @@
 #include "../OpenOVR/Misc/android_api.h"
 #include "../OpenOVR/Misc/xr_ext.h"
 #include "../OpenOVR/Reimpl/BaseInput.h"
+#include "ApiLayerManifest.h"
 #include "XrBackend.h"
 #include "HmdPresenceState.h"
 #include "generated/static_bases.gen.h"
 
-#include <json/json.h>
-
 #include <algorithm>
 #include <chrono>
-#include <fstream>
 #include <iterator>
 #include <memory>
 #include <set>
@@ -199,7 +197,8 @@ static void LogImplicitOpenXRLayers() {}
 //
 // Four loader behaviours this depends on, all learned the hard way:
 //   * XR_API_LAYER_PATH must be set before xrEnumerateApiLayerProperties, not merely before
-//     xrCreateInstance - the loader caches discovery on first enumeration.
+//     xrCreateInstance - we only enable layers that enumeration reported. The loader rereads the
+//     variable on every call, so the earlier instance made by IsHmdPresent does no harm.
 //   * The loader reads it via PlatformUtilsGetSecureEnv, which returns nothing to a
 //     high-integrity process. Under an elevated MO2 this silently finds nothing; the log lines
 //     below are how you tell (a manifest found with no layer enabled means exactly this).
@@ -225,32 +224,7 @@ struct DiscoveredLayer {
 };
 
 #ifdef _WIN32
-// The directory part of a path, with "..\" and friends resolved. Empty if it can't be resolved.
-static std::string CanonicalPath(const std::string& path)
-{
-	char full[MAX_PATH]{};
-	const DWORD len = GetFullPathNameA(path.c_str(), static_cast<DWORD>(std::size(full)), full, nullptr);
-	if (len == 0 || len >= std::size(full))
-		return {};
-	return full;
-}
-
-static std::string DirectoryOf(const std::string& path)
-{
-	const size_t slash = path.find_last_of("\\/");
-	return slash == std::string::npos ? std::string{} : path.substr(0, slash);
-}
-
-// Both canonical, both without a trailing separator. The boundary check stops C:\Game matching
-// C:\GameOther.
-static bool PathIsWithin(const std::string& root, const std::string& path)
-{
-	if (root.empty() || path.size() <= root.size())
-		return false;
-	if (_strnicmp(root.c_str(), path.c_str(), root.size()) != 0)
-		return false;
-	return path[root.size()] == '\\' || path[root.size()] == '/';
-}
+using namespace ocu_api_layers;
 
 // Whole value, however long. Empty if unset - a fixed buffer would silently truncate, and the
 // caller writes this variable back.
@@ -317,83 +291,53 @@ static std::string ApiLayerFolder()
 	return dir + "\\xrlayers";
 }
 
-// Read one manifest and work out where its DLL is. A broken third-party layer must never stop the
-// game starting, so everything here skips rather than aborts.
+// A broken third-party layer must never stop the game starting, so every rejection logs and skips.
 static bool ReadApiLayerManifest(const std::string& path, const std::string& gameRoot, DiscoveredLayer& out)
 {
-	std::ifstream stream(path);
-	if (!stream.is_open()) {
-		OOVR_LOGF("API layers: cannot open %s, skipping", path.c_str());
-		return false;
-	}
+	Manifest manifest;
+	const ManifestStatus status = ReadManifest(path, gameRoot, manifest);
+	const char* const file = path.c_str();
+	const char* const name = manifest.name.c_str();
+	const char* const given = manifest.libraryPath.c_str();
+	const char* const library = manifest.library.c_str();
 
-	Json::CharReaderBuilder builder;
-	Json::Value root;
-	std::string errors;
-	if (!Json::parseFromStream(builder, stream, &root, &errors) || root.isNull()) {
-		OOVR_LOGF("API layers: %s is not valid JSON (%s), skipping", path.c_str(), errors.c_str());
-		return false;
-	}
-
-	const Json::Value& layer = root["api_layer"];
-	if (!layer.isObject() || !layer["name"].isString() || !layer["library_path"].isString()) {
-		OOVR_LOGF("API layers: %s has no api_layer.name / api_layer.library_path, skipping", path.c_str());
-		return false;
-	}
-
-	const std::string name = layer["name"].asString();
-	const std::string libraryPath = layer["library_path"].asString();
-	if (name.empty() || libraryPath.empty()) {
-		OOVR_LOGF("API layers: %s has an empty name or library_path, skipping", path.c_str());
-		return false;
-	}
-
-	// The loader would accept a bare filename here and hand it to the normal DLL search order,
-	// which reaches well outside the game folder. We can't confine that, so we don't allow it.
-	if (libraryPath.find_first_of("\\/") == std::string::npos) {
+	switch (status) {
+	case ManifestStatus::Ok:
+		out = { path, manifest.name, manifest.library };
+		return true;
+	case ManifestStatus::CannotOpen:
+		OOVR_LOGF("API layers: cannot open %s, skipping", file);
+		break;
+	case ManifestStatus::BadJson:
+		OOVR_LOGF("API layers: %s is not valid JSON (%s), skipping", file, manifest.jsonErrors.c_str());
+		break;
+	case ManifestStatus::BadFields:
+		OOVR_LOGF("API layers: %s has no api_layer.name / api_layer.library_path, skipping", file);
+		break;
+	case ManifestStatus::EmptyField:
+		OOVR_LOGF("API layers: %s has an empty name or library_path, skipping", file);
+		break;
+	case ManifestStatus::BareFilename:
 		OOVR_LOGF("API layers: %s gives library_path '%s' as a bare filename - it must be a path"
 		          " (e.g. \".\\\\%s\"), skipping layer '%s'",
-		    path.c_str(), libraryPath.c_str(), libraryPath.c_str(), name.c_str());
-		return false;
-	}
-
-	// Absolute as-is, otherwise relative to the manifest - the loader's own rule.
-	const bool absolute = (libraryPath.size() >= 2 && libraryPath[1] == ':')
-	    || (libraryPath.size() >= 2 && (libraryPath[0] == '\\' || libraryPath[0] == '/')
-	        && (libraryPath[1] == '\\' || libraryPath[1] == '/'));
-	const std::string resolved = CanonicalPath(absolute ? libraryPath : DirectoryOf(path) + "\\" + libraryPath);
-	if (resolved.empty()) {
-		OOVR_LOGF("API layers: %s gives library_path '%s', which could not be resolved to a full"
-		          " path - either it is malformed, or the result is longer than the %d characters"
-		          " GetFullPathName is given here. Skipping layer '%s'.",
-		    path.c_str(), libraryPath.c_str(), (int)MAX_PATH, name.c_str());
-		return false;
-	}
-
-	// A layer must ship inside the game folder, so it stays within the mod manager's view and an
-	// uninstall is complete. A sanity boundary, not a security one - a junction would defeat it.
-	if (!PathIsWithin(gameRoot, resolved)) {
+		    file, given, given, name);
+		break;
+	case ManifestStatus::Unresolvable:
+		OOVR_LOGF("API layers: %s gives library_path '%s', which is malformed or longer than %d"
+		          " characters once resolved - skipping layer '%s'",
+		    file, given, (int)MAX_PATH, name);
+		break;
+	case ManifestStatus::OutsideRoot:
 		OOVR_LOGF("API layers: %s points at %s, which is outside the game folder (%s) -"
 		          " skipping layer '%s'",
-		    path.c_str(), resolved.c_str(), gameRoot.c_str(), name.c_str());
-		return false;
-	}
-
-	// The loader would reject this manifest too, so say so - a half-installed mod otherwise looks
-	// like a layer that is present and silently doing nothing.
-	if (GetFileAttributesA(resolved.c_str()) == INVALID_FILE_ATTRIBUTES) {
+		    file, library, gameRoot.c_str(), name);
+		break;
+	case ManifestStatus::MissingDll:
 		OOVR_LOGF("API layers: %s names %s, which does not exist - skipping layer '%s'",
-		    path.c_str(), resolved.c_str(), name.c_str());
-		return false;
+		    file, library, name);
+		break;
 	}
-
-	// Nothing else is read. api_layer is a Khronos-defined object and this is a Khronos-defined
-	// manifest; OCU adds no keys of its own to it, so a manifest that satisfies the loader
-	// satisfies OCU and there is nothing extra to write for us.
-	out.manifest = path;
-	out.name = name;
-	out.library = resolved;
-	return true;
+	return false;
 }
 
 // Find every usable manifest in the folder, then put the loader's search path in place if there
@@ -455,7 +399,7 @@ static std::vector<DiscoveredLayer> DiscoverApiLayers()
 		// the second quietly breaking the first. A mod manager writing a conflict copy, a kept
 		// backup, or two mods bundling the same layer is enough to cause it.
 		const auto clash = std::find_if(found.begin(), found.end(), [&](const DiscoveredLayer& seen) {
-			return _stricmp(seen.name.c_str(), layer.name.c_str()) == 0;
+			return SameLayerName(seen.name, layer.name);
 		});
 		if (clash != found.end()) {
 			OOVR_LOGF("API layers: %s names layer '%s', which was already accepted from %s -"
@@ -609,7 +553,7 @@ IBackend* DrvOpenXR::CreateOpenXRBackend()
 	OOVR_LOGF("Set OpenXR validation file path: %s", XR_VALIDATION_FILE_NAME);
 #endif
 
-	// Has to precede the enumeration below - the loader caches layer discovery on first use
+	// Has to precede the enumeration below - only layers it reports get enabled
 	std::vector<DiscoveredLayer> discoveredLayers;
 	if (oovr_global_configuration.EnableApiLayers())
 		discoveredLayers = DiscoverApiLayers();

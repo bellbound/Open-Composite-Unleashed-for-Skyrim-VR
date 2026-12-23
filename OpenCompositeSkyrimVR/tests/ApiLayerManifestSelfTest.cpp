@@ -1,22 +1,15 @@
-// Self-test for xrlayers/ manifest discovery.
+// Self-test for xrlayers/ manifest discovery: runs the fixtures through the validation in
+// DrvOpenXR/ApiLayerManifest.h, with the fixture folder standing in for the game folder.
 //
-// DrvOpenXR::ReadApiLayerManifest can't be linked directly - it is static, and reaching it would
-// mean dragging in the whole OpenXR backend. Instead this runs the fixtures through the same
-// vendored jsoncpp with the same predicates, and copies the two containment helpers verbatim.
-// The duplication is the point, and also the maintenance cost: if ReadApiLayerManifest gains or
-// reorders a rejection, Classify() below and the kFixtures table have to follow it.
-//
-// Excluded from normal builds, the same as OCURuntimeSemanticsSelfTest next to it in CMakeLists.
 //   Build:  cmake --build <dir> --target OCUApiLayerManifestSelfTest
 //   Run:    <dir>/tests/OCUApiLayerManifestSelfTest.exe        exit 0 = pass
 
-#include <json/json.h>
-#include <windows.h>
+#include "DrvOpenXR/ApiLayerManifest.h"
 
 #include <cstdio>
-#include <fstream>
 #include <string>
-#include <vector>
+
+using namespace ocu_api_layers;
 
 #ifndef OCU_FIXTURE_DIR
 #define OCU_FIXTURE_DIR "xrlayers-fixtures"
@@ -24,70 +17,20 @@
 
 static int failures = 0;
 
-// ── Copied verbatim from DrvOpenXR.cpp ────────────────────────────────────────────────────────
-
-static std::string CanonicalPath(const std::string& path)
+static const char* Tag(ManifestStatus status)
 {
-	char full[MAX_PATH]{};
-	const DWORD len = GetFullPathNameA(path.c_str(), static_cast<DWORD>(std::size(full)), full, nullptr);
-	if (len == 0 || len >= std::size(full))
-		return {};
-	return full;
-}
-
-static bool PathIsWithin(const std::string& root, const std::string& path)
-{
-	if (root.empty() || path.size() <= root.size())
-		return false;
-	if (_strnicmp(root.c_str(), path.c_str(), root.size()) != 0)
-		return false;
-	return path[root.size()] == '\\' || path[root.size()] == '/';
-}
-
-// ── Manifest validation, mirroring ReadApiLayerManifest's rejection order ──────────────────────
-
-// The short tag each fixture is expected to produce. gameRoot is the folder the fixtures pretend to
-// be installed under - the fixture directory itself - so the containment rejections are reached
-// through the fixtures rather than only through hand-written paths further down.
-static std::string Classify(const std::string& path, const std::string& gameRoot)
-{
-	std::ifstream stream(path);
-	if (!stream.is_open())
-		return "cannot-open";
-
-	Json::CharReaderBuilder builder;
-	Json::Value root;
-	std::string errors;
-	if (!Json::parseFromStream(builder, stream, &root, &errors) || root.isNull())
-		return "bad-json";
-
-	const Json::Value& layer = root["api_layer"];
-	if (!layer.isObject() || !layer["name"].isString() || !layer["library_path"].isString())
-		return "bad-fields";
-
-	const std::string name = layer["name"].asString();
-	const std::string lib = layer["library_path"].asString();
-	if (name.empty() || lib.empty())
-		return "empty-field";
-
-	if (lib.find_first_of("\\/") == std::string::npos)
-		return "bare-filename";
-
-	// Absolute as-is, otherwise relative to the manifest - the loader's own rule.
-	const bool absolute = (lib.size() >= 2 && lib[1] == ':')
-	    || (lib.size() >= 2 && (lib[0] == '\\' || lib[0] == '/') && (lib[1] == '\\' || lib[1] == '/'));
-	const size_t slash = path.find_last_of("\\/");
-	const std::string manifestDir = slash == std::string::npos ? std::string{} : path.substr(0, slash);
-	const std::string resolved = CanonicalPath(absolute ? lib : manifestDir + "\\" + lib);
-	if (resolved.empty())
-		return "unresolvable";
-
-	if (!PathIsWithin(gameRoot, resolved))
-		return "outside-root";
-
-	// The existence check that comes next in production is deliberately not mirrored: no fixture
-	// ships a DLL, so it would reject all of them and tell us nothing.
-	return "parsed";
+	switch (status) {
+	case ManifestStatus::Ok: return "ok";
+	case ManifestStatus::CannotOpen: return "cannot-open";
+	case ManifestStatus::BadJson: return "bad-json";
+	case ManifestStatus::BadFields: return "bad-fields";
+	case ManifestStatus::EmptyField: return "empty-field";
+	case ManifestStatus::BareFilename: return "bare-filename";
+	case ManifestStatus::Unresolvable: return "unresolvable";
+	case ManifestStatus::OutsideRoot: return "outside-root";
+	case ManifestStatus::MissingDll: return "missing-dll";
+	}
+	return "?";
 }
 
 struct FixtureCase {
@@ -95,33 +38,33 @@ struct FixtureCase {
 	const char* expected;
 };
 
-// Every fixture, and the stage it must be rejected at. "parsed" means it survives every check the
-// fixtures can exercise - only the existence of the DLL is left, which no fixture ships.
+// Every fixture, and the stage it must be rejected at. The two accepted ones name placeholder .dll
+// files kept beside them; only their existence is checked.
 static const FixtureCase kFixtures[] = {
-	{ "01-valid-reference.json", "parsed" },
+	{ "01-valid-reference.json", "ok" },
 	{ "02-malformed-json.json", "bad-json" },
 	{ "03-missing-fields.json", "bad-fields" },
 	{ "04-no-api-layer-node.json", "bad-fields" },
-	{ "05-missing-dll.json", "parsed" },
+	{ "05-missing-dll.json", "missing-dll" },
 	{ "06-escapes-game-root.json", "outside-root" },
 	{ "07-absolute-outside.json", "outside-root" },
 	{ "08-bare-filename.json", "bare-filename" },
 	{ "09-empty-name.json", "empty-field" },
 	{ "10-wrong-types.json", "bad-fields" },
 	{ "11-empty-file.json", "bad-json" },
-	{ "12-unknown-extra-key.json", "parsed" },
+	{ "12-unknown-extra-key.json", "ok" },
+	{ "13-root-not-object.json", "bad-fields" },
 };
 
 static void ManifestTests()
 {
-	// The fixtures stand in for a game folder, so a fixture's ".\\thing.dll" is contained and
-	// "..\\..\\..\\Windows\\..." is not, exactly as it would be in a real install.
 	const std::string gameRoot = CanonicalPath(OCU_FIXTURE_DIR);
 
 	printf("Manifest validation (%s)\n", OCU_FIXTURE_DIR);
 	for (const FixtureCase& c : kFixtures) {
 		const std::string full = std::string(OCU_FIXTURE_DIR) + "\\" + c.file;
-		const std::string got = Classify(full, gameRoot);
+		Manifest manifest;
+		const std::string got = Tag(ReadManifest(full, gameRoot, manifest));
 		const bool ok = got == c.expected;
 		printf("  %-30s %-14s %s\n", c.file, got.c_str(), ok ? "ok" : "*** FAIL ***");
 		if (!ok) {
@@ -133,14 +76,12 @@ static void ManifestTests()
 
 // ── Duplicate names ───────────────────────────────────────────────────────────────────────────
 
-// Mirrors the accepted-names check in DiscoverApiLayers. Two manifests naming one layer would put
-// it in the chain twice - the loader deduplicates by neither name nor path - so the second is
-// dropped. Case-insensitive, because a manifest is written by hand and the copy may not match.
+// The loader does not deduplicate, so DiscoverApiLayers drops a second manifest with the same name.
 static void DuplicateNameTests()
 {
 	printf("\nDuplicate layer names\n");
 
-	const std::vector<std::string> accepted = { "XR_APILAYER_FIXTURE_valid" };
+	const std::string accepted = "XR_APILAYER_FIXTURE_valid";
 	struct Case {
 		const char* candidate;
 		bool duplicate;
@@ -154,10 +95,7 @@ static void DuplicateNameTests()
 	};
 
 	for (const Case& c : cases) {
-		bool got = false;
-		for (const std::string& seen : accepted)
-			if (_stricmp(seen.c_str(), c.candidate) == 0)
-				got = true;
+		const bool got = SameLayerName(accepted, c.candidate);
 		printf("  %-32s %-10s %s\n", c.candidate, got ? "DUPLICATE" : "new",
 		    got == c.duplicate ? "ok" : "*** FAIL ***");
 		if (got != c.duplicate)

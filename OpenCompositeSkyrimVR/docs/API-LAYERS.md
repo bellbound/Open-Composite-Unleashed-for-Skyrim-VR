@@ -103,7 +103,7 @@ Because `library_path` may point anywhere under the game folder, one DLL can be 
 layer and an SKSE plugin — useful when your layer needs live game state. Keep the DLL where SKSE
 wants it and put only the manifest in `xrlayers/`:
 
-```
+```text
 Data\SKSE\Plugins\YourMod.dll        the only DLL
 xrlayers\YourMod.json                "library_path": "..\\Data\\SKSE\\Plugins\\YourMod.dll"
 ```

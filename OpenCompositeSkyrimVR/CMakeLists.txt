@@ -74,15 +74,9 @@ include_external_msproject(
 	PLATFORM "AnyCPU"
 )
 
-# RuntimeSwitcher takes its NuGet packages through PackageReference, which needs a restore before
-# the first build. Visual Studio does that implicitly; `cmake --build` runs MSBuild against
-# ALL_BUILD.vcxproj without -restore and doesn't, so on a clean clone the C# build fails with
-# CS0246 on Newtonsoft and OSIcon.
-#
-# This has to happen at configure time, not as a build target. MSBuild reads obj/project.assets.json
-# while *evaluating* the project, so a restore triggered during the build comes too late to affect
-# the build that triggered it. A no-op restore costs a couple of seconds and works offline from the
-# package cache. A failure here is not fatal - only the C# project needs it.
+# `cmake --build` does not restore RuntimeSwitcher's NuGet packages, and MSBuild reads the restore
+# result while evaluating the project, so it has to happen at configure time. Failure is not fatal:
+# only the C# project needs it.
 if (WIN32 AND CMAKE_VS_MSBUILD_COMMAND)
 	execute_process(
 		COMMAND "${CMAKE_VS_MSBUILD_COMMAND}"
@@ -91,6 +85,7 @@ if (WIN32 AND CMAKE_VS_MSBUILD_COMMAND)
 		RESULT_VARIABLE RUNTIME_SWITCHER_RESTORE_RESULT
 		OUTPUT_VARIABLE RUNTIME_SWITCHER_RESTORE_OUTPUT
 		ERROR_VARIABLE RUNTIME_SWITCHER_RESTORE_OUTPUT
+		TIMEOUT 180
 	)
 	if (RUNTIME_SWITCHER_RESTORE_RESULT EQUAL 0)
 		message(STATUS "RuntimeSwitcher: NuGet packages restored")
@@ -1064,10 +1059,7 @@ target_include_directories(OCUDapaCharacterMotionTest PRIVATE ${CMAKE_CURRENT_SO
 target_compile_definitions(OCUDapaCharacterMotionTest PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_link_libraries(OCUDapaCharacterMotionTest PRIVATE d3d11 d3dcompiler)
 
-# Runs tests/xrlayers-fixtures/ through the same jsoncpp and the same validation predicates as
-# DrvOpenXR::ReadApiLayerManifest, plus the game-folder containment and duplicate-name cases.
-# Excluded from normal builds, as OCURuntimeSemanticsSelfTest above is; the test's own header
-# comment has the build and run lines.
+# Checks DrvOpenXR/ApiLayerManifest.h against tests/xrlayers-fixtures/. Built and run by hand.
 if (WIN32)
 	add_executable(OCUApiLayerManifestSelfTest EXCLUDE_FROM_ALL
 		tests/ApiLayerManifestSelfTest.cpp
